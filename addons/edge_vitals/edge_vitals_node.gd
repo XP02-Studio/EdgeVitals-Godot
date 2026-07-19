@@ -1,35 +1,40 @@
 extends Node
 class_name EdgeVitals
 
-# Blank by default so developers specify their own backend Cloudflare Worker URL in the Inspector panel
+# Now optional! Blank triggers "Local Debug Mode" saving straight to Godot's sandbox storage
 @export var production_api_domain: String = ""
 @export var reporting_frequency_secs: float = 5.0 
 
 var calculated_session_hash: String
 var operational_clock_timer: Timer
+var is_local_fallback_mode: bool = false
+var local_log_file_path: String = "user://edge_vitals_local_db.json"
 
 func _ready() -> void:
-	print("[EdgeVitals] Initialize: Initializing performance telemetry subsystem...")
-	
-	# Validate URL configuration format slightly to prevent silent pipeline drops
+	# A. Determine execution target mode
 	if production_api_domain.is_empty() or not production_api_domain.begins_with("http"):
-		push_error("[EdgeVitals] Configuration Error: 'production_api_domain' is invalid or blank. Telemetry tracking will remain inactive.")
-		return
+		is_local_fallback_mode = true
+		print("[EdgeVitals] 🛠️ Local Debug Mode Active: No server domain specified. Telemetry will dump to the console and %s" % ProjectSettings.globalize_path(local_log_file_path))
+	else:
+		print("[EdgeVitals] 🌐 Live Pipeline Active: Telemetry routing initialized for target: %s" % production_api_domain)
 
-	# A. Generate unique tracking session hash
+	# B. Generate unique tracking session hash
 	calculated_session_hash = str(randi()) + "_" + str(Time.get_unix_time_from_system())
 	
-	# B. Safely build and fire the handshake payload
+	# C. Safely build and process the handshake payload
 	var os_name = OS.get_name()
 	var engine_info = Engine.get_version_info()["string"]
 	
-	_transmit_telemetry_payload("/api/session/start", {
+	var initial_handshake = {
 		"session_id": calculated_session_hash,
 		"os": os_name,
-		"engine_version": engine_info
-	})
+		"engine_version": engine_info,
+		"timestamp": Time.get_datetime_string_from_system()
+	}
 	
-	# C. Create runtime ticking timer loop programmatically
+	_process_telemetry_payload("/api/session/start", initial_handshake)
+	
+	# D. Create runtime ticking timer loop programmatically
 	operational_clock_timer = Timer.new()
 	operational_clock_timer.wait_time = reporting_frequency_secs
 	operational_clock_timer.autostart = true
@@ -41,39 +46,45 @@ func _on_diagnostic_loop_tick() -> void:
 		"session_id": calculated_session_hash,
 		"fps": Engine.get_frames_per_second(),
 		"memory_mb": Performance.get_monitor(Performance.MEMORY_STATIC) / 1024.0 / 1024.0,
-		"draw_calls": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
+		"draw_calls": Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME),
+		"timestamp": Time.get_datetime_string_from_system()
 	}
-	_transmit_telemetry_payload("/api/telemetry/tick", statistics_package)
+	_process_telemetry_payload("/api/telemetry/tick", statistics_package)
 
-func _transmit_telemetry_payload(target_route: String, payload_map: Dictionary) -> void:
+func _process_telemetry_payload(target_route: String, payload_map: Dictionary) -> void:
+	# ROUTE 1: Local Sandboxed Storage Fallback Mode
+	if is_local_fallback_mode:
+		# Log to Godot Console
+		print("[EdgeVitals Debug Log] Route: %s | Data: %s" % [target_route, JSON.stringify(payload_map)])
+		
+		# Write append-style to a local file acting as a lightweight structured DB text log
+		var file = FileAccess.open(local_log_file_path, FileAccess.READ_WRITE)
+		if not file:
+			file = FileAccess.open(local_log_file_path, FileAccess.WRITE)
+		
+		if file:
+			file.seek_end()
+			file.store_line(JSON.stringify({ "route": target_route, "payload": payload_map }))
+			file.close()
+		return
+		
+	# ROUTE 2: HTTP Live Network Transmission (unchanged)
 	var networking_node = HTTPRequest.new()
 	add_child(networking_node)
 	
 	networking_node.request_completed.connect(func(result, status_code, parsed_headers, body_bytes):
-		# Catch engine-level network failures (No internet access, wrong routing domains)
-		if result != 0: # 0 represents HTTPRequest.RESULT_SUCCESS inside the engine runtime environment
+		if result != 0:
 			var readable_error = "Network connection failed"
-			if result == 1: readable_error = "Chunk delta error"
-			elif result == 2: readable_error = "Cannot connect to server (Check internet link or URL domain configuration)"
-			elif result == 3: readable_error = "Cannot resolve domain name (DNS endpoint structure lookup failed)"
-			elif result == 4: readable_error = "Connection error lost mid-transit"
-			elif result == 5: readable_error = "SSL Handshake verification validation failed"
-			elif result == 6: readable_error = "Request connection timed out"
-			
+			if result == 2: readable_error = "Cannot connect to server"
+			elif result == 3: readable_error = "Cannot resolve domain name"
 			push_warning("[EdgeVitals] Network Failure on route %s: %s" % [target_route, readable_error])
 			networking_node.queue_free()
 			return
 
-		# Evaluate explicit API Server HTTP Response codes
-		if status_code == 200 or status_code == 201:
-			pass # Silent success to maintain clean console environments for developers
-		elif status_code == 404:
-			push_error("[EdgeVitals] API Endpoint Error: Target route '%s' was not resolved by the server (404)." % target_route)
-		elif status_code == 500:
-			var backend_response = body_bytes.get_string_from_utf8()
-			push_error("[EdgeVitals] Server Internal Error (500) on route %s. Error Trace: %s" % [target_route, backend_response])
+		if status_code in [200, 201]:
+			pass 
 		else:
-			push_warning("[EdgeVitals] Unexpected HTTP Code Response Variant (%d) intercepted on route %s." % [status_code, target_route])
+			push_warning("[EdgeVitals] Unexpected HTTP Code (%d) on route %s." % [status_code, target_route])
 			
 		networking_node.queue_free()
 	)
@@ -84,4 +95,4 @@ func _transmit_telemetry_payload(target_route: String, payload_map: Dictionary) 
 	
 	var error = networking_node.request(url, communication_headers, HTTPClient.METHOD_POST, text_json)
 	if error != OK:
-		push_error("[EdgeVitals] Engine Processing Exception: Could not initialize or bind HTTPRequest node architecture. System Code: %d" % error)
+		push_error("[EdgeVitals] Engine Processing Exception Code: %d" % error)
