@@ -1,0 +1,8 @@
+* export-ignore
+
+addons/edge_vitals/ export-ignore=false
+
+plugin.cfg export-ignore=false
+README.md export-ignore=false
+LICENSE export-ignore=false
+icon.svg export-ignore=false
